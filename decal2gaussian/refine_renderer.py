@@ -13,9 +13,13 @@ def refine_Image_merge(wall_path, shape_path, opacity=0.9, displace_strength=1.5
     h, w = wall.shape[:2]
     wall_gray = cv2.cvtColor(wall, cv2.COLOR_BGR2GRAY)
 
+    # 暗い素材でも凹凸を拾えるよう対数圧縮した輝度を作成（完全な黒では勾配0のまま）
+    log_scale = 0.08
+    norm_gray = (np.log1p(wall_gray / log_scale) / np.log1p(1.0 / log_scale)).astype(np.float32)
+
     # 2. 壁の微細な凹凸に合わせて図形を数ピクセル歪ませる（Displace処理）
     # 細かいノイズ成分（高周波）と大きな凹凸を抽出
-    blur_gray = cv2.GaussianBlur(wall_gray, (9, 9), 0)
+    blur_gray = cv2.GaussianBlur(norm_gray, (9, 9), 0)
     grad_x = cv2.Sobel(blur_gray, cv2.CV_32F, 1, 0, ksize=3)
     grad_y = cv2.Sobel(blur_gray, cv2.CV_32F, 0, 1, ksize=3)
 
@@ -27,30 +31,45 @@ def refine_Image_merge(wall_path, shape_path, opacity=0.9, displace_strength=1.5
     shape_bgr = shape_displaced[:, :, :3]
     alpha = shape_displaced[:, :, 3]
 
-    # 3. 溝の透過と「かすれ（経年劣化）」の生成
-    # 壁の暗い溝（レンガの目地や深いヒビ）は塗料が乗らないようにマスクを削る
-    crevice_mask = np.clip((wall_gray - 0.15) / 0.25, 0.0, 1.0)
+    # 3. 溝の透過と「かすれ（経年劣化）」の生成（局所的な相対比ベース）
+    # モルフォロジー・クロージングで周囲の基準面を推定することで、
+    # 黒背景や暗い物体でも消えず、かつ輪郭にハローを出さずに実際の溝・微細凹みだけを透過させる
+    eps = 0.05
 
-    # 壁の明暗とノイズを掛け合わせて不規則な剥がれマスクを生成
-    wear_mask = np.clip(wall_gray - wear_amount, 0.0, 1.0)
-    wear_mask = np.clip(wear_mask * 2.5, 0.0, 1.0) # コントラスト強調
+    # 壁の暗い溝（レンガの目地や深いヒビ）は塗料が乗らないようにマスクを削る
+    crevice_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+    crevice_ref = cv2.morphologyEx(wall_gray, cv2.MORPH_CLOSE, crevice_kernel)
+    crevice_ratio = (wall_gray + eps) / (crevice_ref + eps)
+    crevice_mask = np.clip((crevice_ratio - 0.45) / 0.40, 0.0, 1.0)
+
+    # 壁表面の細かな凹凸（微細凹み・ザラつき）から不規則なかすれマスクを生成
+    detail_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    detail_ref = cv2.morphologyEx(wall_gray, cv2.MORPH_CLOSE, detail_kernel)
+    detail_ratio = (wall_gray + eps) / (detail_ref + eps)
+    wear_drop = np.maximum(0.0, 1.0 - detail_ratio)
+    wear_mask = np.clip(1.0 - wear_drop * (wear_amount * 18.0), 0.0, 1.0)
 
     # マスクを統合し、エッジをわずかにぼかしてデジタル特有の硬さを消す
     combined_alpha = alpha * crevice_mask * wear_mask
     final_alpha = cv2.GaussianBlur(combined_alpha, (3, 3), 0) * opacity
     final_alpha = np.expand_dims(final_alpha, axis=2)
 
-    # 4. 壁の陰影・照明（ライティング）の転写
-    # 壁の「局所的な明るさの変化」だけを抽出し、図形の色に掛け合わせる
-    # これにより白や明るい色のペンキでも壁の凹凸・影が浮き出る
-    local_mean = cv2.GaussianBlur(wall_gray, (101, 101), 0) + 1e-5
-    lighting_map = np.expand_dims(wall_gray / local_mean, axis=2)
+    # 4. 壁の陰影・照明（ライティング）と表面ハイライトの転写
+    # 分子・分母の両方にバイアスを足すことで、黒背景(0/0)でも暗く沈まず、
+    # 明るい壁でも暗い素材でも局所的な凹凸・影が自然に浮き出る
+    light_eps = 0.08
+    local_mean = cv2.GaussianBlur(wall_gray, (101, 101), 0)
+    lighting_map = np.expand_dims((wall_gray + light_eps) / (local_mean + light_eps), axis=2)
     lighting_map = np.clip(lighting_map, 0.45, 1.25)
 
-    # 陰影を適用したペイント色
-    painted_bgr = shape_bgr * lighting_map
+    # 表面の局所的なハイライト（光沢・反射）をわずかにペイント上に乗せる
+    local_mean_bgr = cv2.GaussianBlur(wall, (101, 101), 0)
+    specular = np.maximum(0.0, wall - local_mean_bgr) * 0.25
 
-    # 6. 最終合成
+    # 陰影とハイライトを適用したペイント色
+    painted_bgr = np.clip(shape_bgr * lighting_map + specular, 0.0, 1.0)
+
+    # 5. 最終合成
     result = wall * (1.0 - final_alpha) + painted_bgr * final_alpha
     result = np.clip(result * 255.0, 0, 255).astype(np.uint8)
 
