@@ -1,5 +1,6 @@
 import cv2
 import numpy as np
+import sys
 
 _INTRINSIC_MODELS = None
 
@@ -23,9 +24,11 @@ def _extract_light_and_shadow_intrinsic(wall_bgr: np.ndarray):
 
     models = _get_intrinsic_models()
     wall_rgb = cv2.cvtColor(np.clip(wall_bgr, 0.0, 1.0), cv2.COLOR_BGR2RGB)
-    results = run_pipeline(wall_rgb, models=models)
+    results = run_pipeline(models, wall_rgb)
 
-    shading = results["hr_shd"]
+    shading = results.get("hr_shd")
+    if shading is None:
+        shading = results.get("dif_shd", results.get("shading"))
     if shading.ndim == 3:
         # 物体色が混入しないよう輝度成分のみを使用
         shading_gray = cv2.cvtColor(shading.astype(np.float32), cv2.COLOR_RGB2GRAY)
@@ -43,17 +46,6 @@ def _extract_light_and_shadow_intrinsic(wall_bgr: np.ndarray):
     shadow_map = np.clip(rel_shading, 0.45, 1.25)[:, :, None]
     specular = np.clip(rel_shading - 1.0, 0.0, 0.6)[:, :, None] * 0.35
     return shadow_map.astype(np.float32), specular.astype(np.float32)
-
-
-def _extract_light_and_shadow_fallback(wall_gray: np.ndarray):
-    """Intrinsic が未インストールの場合の輝度ベースフォールバック"""
-    light_eps = 0.08
-    local_mean = cv2.GaussianBlur(wall_gray, (101, 101), 0)
-    shadow_map = np.expand_dims((wall_gray + light_eps) / (local_mean + light_eps), axis=2)
-    shadow_map = np.clip(shadow_map, 0.45, 1.25)
-    specular = np.expand_dims(np.maximum(0.0, wall_gray - local_mean) * 0.25, axis=2)
-    return shadow_map.astype(np.float32), specular.astype(np.float32)
-
 
 def refine_Image_merge(
     wall_path,
@@ -94,11 +86,11 @@ def refine_Image_merge(
     final_alpha = cv2.GaussianBlur(combined_alpha, (3, 3), 0) * opacity
     final_alpha = np.expand_dims(final_alpha, axis=2)
 
-    # 3. Intrinsic AI による光と影の成分の抽出・転写 (未導入時は従来方式にフォールバック)
+    # 3. Intrinsic AI による光と影の成分の抽出・転写 (未導入時は強制終了)
     try:
         shadow_map, specular = _extract_light_and_shadow_intrinsic(wall)
     except ImportError:
-        shadow_map, specular = _extract_light_and_shadow_fallback(wall_gray)
+        sys.exit("Intrinsic の実行に失敗したため終了します: {e}")
 
     painted_bgr = np.clip(shape_bgr * shadow_map + specular, 0.0, 1.0)
 
