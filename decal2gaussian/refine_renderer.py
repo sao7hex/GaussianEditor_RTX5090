@@ -4,12 +4,12 @@ import numpy as np
 def refine_Image_merge(
     wall_path,
     shape_path,
-    opacity=0.9,
+    opacity=1.0,
     displace_strength=1.5,
     wear_amount=0.15,
-    saturation_scale=0.88,
-    env_blend=0.08,
-    black_lift=0.5,
+    saturation_scale=0.92,
+    env_blend=0.0,
+    black_lift=0.35,
 ):
     # 1. 画像読み込み（壁はBGR、図形はBGRAで読み込む）
     wall = cv2.imread(wall_path).astype(np.float32) / 255.0
@@ -63,35 +63,36 @@ def refine_Image_merge(
     final_alpha = cv2.GaussianBlur(combined_alpha, (3, 3), 0) * opacity
     final_alpha = np.expand_dims(final_alpha, axis=2)
 
-    # 4. デカール周辺リングの色味・黒浮き合わせ
+    # 4. デカール周辺リングの黒浮き合わせ (無彩色の黒レベルのみを参照し、背景の固有色が移らないようにする)
     fg_mask = (alpha > 0.05).astype(np.uint8)
     ring_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (21, 21))
     ring_mask = (cv2.dilate(fg_mask, ring_kernel) - fg_mask) > 0
     if np.any(ring_mask):
         ring_pixels = wall[ring_mask]
-        ring_mean_bgr = np.mean(ring_pixels, axis=0)
-        black_level = np.percentile(ring_pixels, 5, axis=0)
+        ring_gray = wall_gray[ring_mask]
+        black_level = float(np.percentile(ring_gray, 5))
         shape_bgr = black_level * black_lift + shape_bgr * (1.0 - black_level * black_lift)
-        shape_bgr = shape_bgr * (1.0 - env_blend) + ring_mean_bgr * env_blend
+        if env_blend > 0.0:
+            ring_mean_bgr = np.mean(ring_pixels, axis=0)
+            shape_bgr = shape_bgr * (1.0 - env_blend) + ring_mean_bgr * env_blend
 
     # 5. 彩度の調整 (CG特有の鮮やかさを抑えて写真に馴染ませる)
     hsv = cv2.cvtColor(np.clip(shape_bgr, 0.0, 1.0).astype(np.float32), cv2.COLOR_BGR2HSV)
     hsv[:, :, 1] = np.clip(hsv[:, :, 1] * saturation_scale, 0.0, 1.0)
     shape_bgr = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
 
-    # 6. RGB チャンネル別の局所照明マップと表面ハイライトの転写
-    # 分子・分母の両方にバイアスを足すことで、黒背景(0/0)でも暗く沈まず、
-    # 明るい壁でも暗い素材でも局所的な凹凸・影の色味まで自然に浮き出る
+    # 6. 壁の陰影・照明（ライティング）と表面ハイライトの転写
+    # 背景の固有色（赤など）が白いデカールに移らないよう、輝度 (wall_gray) ベースで陰影と光沢を計算する
     light_eps = 0.08
-    local_mean_bgr = cv2.GaussianBlur(wall, (101, 101), 0)
-    lighting_map_bgr = (wall + light_eps) / (local_mean_bgr + light_eps)
-    lighting_map_bgr = np.clip(lighting_map_bgr, 0.45, 1.25)
+    local_mean = cv2.GaussianBlur(wall_gray, (101, 101), 0)
+    lighting_map = np.expand_dims((wall_gray + light_eps) / (local_mean + light_eps), axis=2)
+    lighting_map = np.clip(lighting_map, 0.45, 1.25)
 
-    # 表面の局所的なハイライト（光沢・反射）をわずかにペイント上に乗せる
-    specular = np.maximum(0.0, wall - local_mean_bgr) * 0.25
+    # 表面の局所的なハイライト（光沢・反射）を無彩色としてわずかにペイント上に乗せる
+    specular = np.expand_dims(np.maximum(0.0, wall_gray - local_mean) * 0.25, axis=2)
 
     # 陰影とハイライトを適用したペイント色
-    painted_bgr = np.clip(shape_bgr * lighting_map_bgr + specular, 0.0, 1.0)
+    painted_bgr = np.clip(shape_bgr * lighting_map + specular, 0.0, 1.0)
 
     # 7. 最終合成
     result = wall * (1.0 - final_alpha) + painted_bgr * final_alpha
