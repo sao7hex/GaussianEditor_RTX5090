@@ -34,9 +34,13 @@ def main():
     parser.add_argument("--gs_iterations", type=int, default=3000, help="3DGS 学習ステップ数 (デフォルト: 3000)")
     parser.add_argument("--no_refine", action="store_true", help="画像を結合するときに、refineせずに結合する")
     parser.add_argument("--from_scratch", action="store_true", help="既存PLYを使わず、COLMAP初期点群からゼロから3DGSを生成する")
-    parser.add_argument("--use_train_py", action="store_true", help="gaussiansplatting/train.py を呼び出して3DGSを生成する")
     parser.add_argument("--skip_gs", action="store_true", help="3DGS学習をスキップし、レンダリングと画像合成のみ行う")
+    parser.add_argument("--make_dataset", action="store_true", help="refineありなしの3DGSシーンを作成する")
     args = parser.parse_args()
+
+    # 0. オプションの確認
+    if args.make_dataset and args.no_refine:
+        sys.exit("併用できないオプションがあります．(--make_dataset & --no_refine)")
 
     # 1. 入力パスの解決
     project_dir = resolve_project_dir(args.project)
@@ -78,38 +82,90 @@ def main():
     print(f"  - 通常版 (全メッシュ描画)          : {full_dir}")
 
     # 4. 元画像 (背面) とオクルーダー版レンダリング画像 (前面) を2Dレイヤー合成
+    # refineなし
     if args.no_refine:
         merged_dir = project_dir / "output" / "renders_not-refine_merged"
-    else:
+    # refineあり
+    elif not args.make_dataset:
         merged_dir = project_dir / "output" / "renders_refine_merged"
-    merged_paths = merge_occluded_with_original_images(
-        cameras=train_cams,
-        colmap_dir=colmap_dir,
-        occluded_dir=str(occluded_dir),
-        output_dir=str(merged_dir),
-        cam_indices=cam_indices,
-        no_refine_Flag=args.no_refine
-    )
-    print(f"レイヤー合成完了: {len(merged_paths)} 枚を保存しました -> {merged_dir}")
+    # refineありなし両方　(データセット)
+    else:
+        refine_merged_dir = project_dir / "output" / "renders_refine_merged"
+        not_refine_merged_dir = project_dir / "output" / "renders_not-refine_merged"
+    
+    # 画像結合
+    # データセット作る場合
+    if args.make_dataset:
+        refine_merged_paths = merge_occluded_with_original_images(
+            cameras=train_cams,
+            colmap_dir=colmap_dir,
+            occluded_dir=str(occluded_dir),
+            output_dir=str(refine_merged_dir),
+            cam_indices=cam_indices,
+            no_refine_Flag=False
+        )
+        print(f"(refine有)レイヤー合成完了: {len(refine_merged_paths)} 枚を保存しました -> {refine_merged_dir}")
+        not_refine_merged_paths = merge_occluded_with_original_images(
+            cameras=train_cams,
+            colmap_dir=colmap_dir,
+            occluded_dir=str(occluded_dir),
+            output_dir=str(not_refine_merged_dir),
+            cam_indices=cam_indices,
+            no_refine_Flag=True
+        )
+        print(f"(refine無)レイヤー合成完了: {len(not_refine_merged_paths)} 枚を保存しました -> {not_refine_merged_dir}")
+    # 通常
+    else:
+        merged_paths = merge_occluded_with_original_images(
+            cameras=train_cams,
+            colmap_dir=colmap_dir,
+            occluded_dir=str(occluded_dir),
+            output_dir=str(merged_dir),
+            cam_indices=cam_indices,
+            no_refine_Flag=args.no_refine
+        )
+        print(f"レイヤー合成完了: {len(merged_paths)} 枚を保存しました -> {merged_dir}")
 
     # 5. renders_merged/ の画像で 3DGS シーンを生成・保存
     if not args.skip_gs:
-        # --use_train_pyをオンにした時，train_runner.pyが動く
-        if args.use_train_py:
-            saved_ply = run_gaussiansplatting_train_py(
-                root_dir=ROOT_DIR,
-                colmap_dir=colmap_dir,
-                merged_dir=str(merged_dir),
+        #データセット
+        if args.make_dataset:
+            #refine有の生成
+            refine_output_ply = project_dir / "output" / "refine_finetuned_model" / "point_cloud.ply"
+            saved_ply = train_3dgs_from_merged_images(
+                gaussian=gaussian,
+                scene=scene,
                 cameras=train_cams,
-                work_dataset_dir=str(project_dir / "_cache" / "train_dataset"),
-                model_out_dir=str(project_dir / "output" / "train_py_model"),
+                merged_dir=str(refine_merged_dir),
+                output_ply_path=str(refine_output_ply),
                 iterations=args.gs_iterations,
+                from_scratch=args.from_scratch,
             )
-            print(f"train.py による 3DGS 生成完了: {saved_ply}")
-
-        # 何も指定していない・--from_scratchをオンにした時，gs_trainer.pyが動く
+            print(f"(refine有)3DGS 生成完了: {saved_ply}")
+            #refine無の生成
+            not_refine_output_ply = project_dir / "output" / "not_refine_finetuned_model" / "point_cloud.ply"
+            gaussian, scene, train_cams = load_ply_and_colmap(
+                ply_path=ply_path,
+                colmap_dir=colmap_dir,
+                work_dir=str(project_dir / "_cache"),
+                load_ply=not args.from_scratch,
+            )
+            saved_ply = train_3dgs_from_merged_images(
+                gaussian=gaussian,
+                scene=scene,
+                cameras=train_cams,
+                merged_dir=str(not_refine_merged_dir),
+                output_ply_path=str(not_refine_output_ply),
+                iterations=args.gs_iterations,
+                from_scratch=args.from_scratch,
+            )
+            print(f"(refine無)3DGS 生成完了: {saved_ply}")
+        #通常
         else:
-            output_ply = project_dir / "output" / "finetuned_model" / "point_cloud.ply"
+            if args.no_refine:
+                output_ply = project_dir / "output" / "not_refine_finetuned_model" / "point_cloud.ply"
+            else:
+                output_ply = project_dir / "output" / "finetuned_model" / "point_cloud.ply"
             saved_ply = train_3dgs_from_merged_images(
                 gaussian=gaussian,
                 scene=scene,
