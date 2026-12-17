@@ -18,12 +18,18 @@ from io_utils import (
 from mesh_renderer import render_glb_from_cameras
 from merge_renderer import merge_occluded_with_original_images
 from gs_trainer import train_3dgs_from_merged_images
-from train_runner import run_gaussiansplatting_train_py
 
 
 def main():
     parser = argparse.ArgumentParser()
+    # 必須
     parser.add_argument("-p", "--project", type=str, required=True, help="projects/ 配下のプロジェクト名またはパス")
+    # 起動オプション    
+    parser.add_argument("--no_refine", action="store_true", help="画像を結合するときに、refineせずに結合する")
+    parser.add_argument("--from_scratch", action="store_true", help="既存PLYを使わず、COLMAP初期点群からゼロから3DGSを生成する")
+    parser.add_argument("--skip_gs", action="store_true", help="3DGS学習をスキップし、レンダリングと画像合成のみ行う")
+    parser.add_argument("--make_dataset", action="store_true", help="refineありなしの3DGSシーンを作成する")
+    # 生成オプション(ほぼ使わない)
     parser.add_argument("--cam_id", type=int, default=None, help="特定のカメラIDのみレンダリングする場合に指定 (未指定時は全カメラ)")
     parser.add_argument("--shaded", action="store_true", help="ライティングあり (非フラット) でレンダリングする")
     parser.add_argument("--alpha_mode", type=str, default="MASK", choices=["MASK", "BLEND", "OPAQUE"], help="透明領域の描画モード (デフォルト: MASK)")
@@ -32,10 +38,6 @@ def main():
     parser.add_argument("--double_sided", action="store_true", help="背面カリングを無効化し、法線が裏向きのポリゴンも両面描画する")
     parser.add_argument("--render_last_mesh", action="store_true", help="最後のメッシュ (地面等) を透過せずそのまま描画する")
     parser.add_argument("--gs_iterations", type=int, default=3000, help="3DGS 学習ステップ数 (デフォルト: 3000)")
-    parser.add_argument("--no_refine", action="store_true", help="画像を結合するときに、refineせずに結合する")
-    parser.add_argument("--from_scratch", action="store_true", help="既存PLYを使わず、COLMAP初期点群からゼロから3DGSを生成する")
-    parser.add_argument("--skip_gs", action="store_true", help="3DGS学習をスキップし、レンダリングと画像合成のみ行う")
-    parser.add_argument("--make_dataset", action="store_true", help="refineありなしの3DGSシーンを作成する")
     args = parser.parse_args()
 
     # 0. オプションの確認
@@ -124,7 +126,8 @@ def main():
             cam_indices=cam_indices,
             no_refine_Flag=args.no_refine
         )
-        print(f"レイヤー合成完了: {len(merged_paths)} 枚を保存しました -> {merged_dir}")
+        refine_message = "(refine無)" if args.no_refine else "(refine有)"
+        print(f"{refine_message}レイヤー合成完了: {len(merged_paths)} 枚を保存しました -> {merged_dir}")
 
     # 5. renders_merged/ の画像で 3DGS シーンを生成・保存
     if not args.skip_gs:
@@ -165,7 +168,7 @@ def main():
             if args.no_refine:
                 output_ply = project_dir / "output" / "not_refine_finetuned_model" / "point_cloud.ply"
             else:
-                output_ply = project_dir / "output" / "finetuned_model" / "point_cloud.ply"
+                output_ply = project_dir / "output" / "refine_finetuned_model" / "point_cloud.ply"
             saved_ply = train_3dgs_from_merged_images(
                 gaussian=gaussian,
                 scene=scene,
@@ -175,7 +178,8 @@ def main():
                 iterations=args.gs_iterations,
                 from_scratch=args.from_scratch,
             )
-            print(f"3DGS 生成完了: {saved_ply}")
+            refine_message = "(refine無)" if args.no_refine else "(refine有)"
+            print(f"{refine_message}3DGS 生成完了: {saved_ply}")
 
 
 if __name__ == "__main__":
